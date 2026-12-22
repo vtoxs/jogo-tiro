@@ -1,18 +1,22 @@
 // Tiro na Câmera — jogo de tiro multiplayer estilo Light Wars AR (sem ARCore).
 // Servidor autoritativo: salas por código, vida/dano/munição validados aqui.
 //
-// Como a mira funciona:
-// - Na calibração, cada jogador fica de frente pro amigo (2 jogadores) ou
-//   de frente pro centro da roda (3-4) e aperta "Pronto". Isso define o
-//   "zero" da bússola dele: apontar pra frente = mirar no centro/amigo.
-// - Cada jogador tem uma posição virtual numa roda. O servidor calcula em
-//   que direção (ângulo) cada oponente está em relação à calibração do
-//   atirador. Tiro acerta se a mira estiver dentro da tolerância desse
-//   ângulo (e a altura/pitch estiver razoável).
-// - Botões ◀ ▶ fazem o jogador andar de lado na roda (dê o passo de verdade
-//   também!), mudando o ângulo em que os outros precisam mirar.
-// Limitação honesta: sem ARCore o celular não sabe onde o corpo do amigo
-// está de verdade; a posição é virtual e guiada pela calibração + setinha.
+// Como a mira funciona (pedido do vituu: tiro só conta se acertar a pessoa):
+// - O cliente roda detecção de pessoa na câmera (TensorFlow.js COCO-SSD
+//   lite, tudo no celular; nenhuma imagem é enviada pra cá). Ao atirar, ele
+//   manda só dados mínimos: se havia pessoa na mira central, quão
+//   centralizada ela estava e o tamanho aparente dela.
+// - Com detecção ligada, o servidor SÓ aplica dano se: pessoa na mira E
+//   direção/bússola plausível em relação ao oponente (tolerância generosa,
+//   pra bússola que deriva não quebrar o jogo). Sem pessoa na mira = errou,
+//   sem dano. Pessoa bem centralizada = "na mosca", dano dobrado.
+// - Na calibração, cada jogador fica de frente pro amigo e aperta "Pronto";
+//   isso define o "zero" da bússola. Cada jogador tem uma posição virtual
+//   numa roda e o servidor calcula a direção de cada oponente pra checar a
+//   plausibilidade. Botões ◀ ▶ andam de lado na roda (dê o passo também!).
+// - Fallback: se o modelo não carregar ou não houver câmera, o cliente avisa
+//   na tela e manda detectionMode=false; aí vale a regra antiga, só direção
+//   com tolerância apertada.
 
 const http = require('http');
 const fs = require('fs');
@@ -30,9 +34,16 @@ const RELOAD_MS = 1500;
 const RESPAWN_MS = 3000;
 const INVULN_MS = 2000;
 const KILLS_TO_WIN = 5;
-const HIT_TOLERANCE_DEG = 14;      // tolerância horizontal do acerto
-const HEADSHOT_TOLERANCE_DEG = 4;  // mira bem no meio = dano dobrado
-const PITCH_TOLERANCE_DEG = 35;    // tolerância de altura da mira
+const HIT_TOLERANCE_DEG = 14;      // fallback sem detecção: tolerância do acerto
+const HEADSHOT_TOLERANCE_DEG = 4;  // fallback: mira bem no meio = dano dobrado
+const PITCH_TOLERANCE_DEG = 35;    // fallback: tolerância de altura da mira
+// Com detecção de pessoa: a pessoa na câmera é quem manda; a direção só
+// precisa ser plausível (tolerância generosa pra bússola que deriva).
+const PLAUSIBLE_TOLERANCE_DEG = 50;
+const PLAUSIBLE_PITCH_DEG = 55;
+const HEADSHOT_CENTRALITY = 0.72;  // pessoa bem no centro da mira = na mosca
+const MIN_PERSON_SIZE = 0.008;     // tamanho aparente mínimo (fração da tela)
+const clamp01 = (n) => (typeof n === 'number' && Number.isFinite(n)) ? Math.max(0, Math.min(1, n)) : 0;
 const MOVE_SPEED_DEG_S = 28;       // andar de lado na roda
 const COUNTDOWN_MS = 3000;
 
@@ -173,9 +184,27 @@ function handleShoot(room, shooter, msg) {
     const diff = Math.abs(norm180(bearingRel(shooter, target) - shooter.aimRel));
     if (diff < bestDiff) { bestDiff = diff; best = target; }
   }
-  const pitchOk = Math.abs(shooter.pitch) <= PITCH_TOLERANCE_DEG;
-  if (best && bestDiff <= HIT_TOLERANCE_DEG && pitchOk) {
-    const headshot = bestDiff <= HEADSHOT_TOLERANCE_DEG && Math.abs(shooter.pitch) <= 8;
+  // Detecção de pessoa (cliente): só dados mínimos do tiro, sem imagem.
+  const detectionMode = msg.detectionMode === true;
+  const centrality = clamp01(msg.centrality);
+  const sizeRelative = clamp01(msg.sizeRelative);
+  const personNaMira = detectionMode && msg.personNaMira === true && sizeRelative >= MIN_PERSON_SIZE;
+
+  let hit = false, headshot = false, missReason = 'direction';
+  if (detectionMode) {
+    // Tiro só conta se acertar a pessoa de verdade na câmera.
+    if (!personNaMira) {
+      missReason = 'no-person';
+    } else if (best && bestDiff <= PLAUSIBLE_TOLERANCE_DEG && Math.abs(shooter.pitch) <= PLAUSIBLE_PITCH_DEG) {
+      hit = true;
+      headshot = centrality >= HEADSHOT_CENTRALITY;
+    }
+  } else if (best && bestDiff <= HIT_TOLERANCE_DEG && Math.abs(shooter.pitch) <= PITCH_TOLERANCE_DEG) {
+    // Fallback sem detecção (modelo/câmera indisponível): regra antiga.
+    hit = true;
+    headshot = bestDiff <= HEADSHOT_TOLERANCE_DEG && Math.abs(shooter.pitch) <= 8;
+  }
+  if (hit) {
     const dmg = headshot ? DAMAGE_HEADSHOT : DAMAGE;
     best.hp = Math.max(0, best.hp - dmg);
     sendEvent(room, { kind: 'hit', shooterId: shooter.id, targetId: best.id, damage: dmg, headshot });
@@ -187,7 +216,7 @@ function handleShoot(room, shooter, msg) {
       if (shooter.kills >= KILLS_TO_WIN) { broadcast(room); endRound(room, shooter); return; }
     }
   } else {
-    sendEvent(room, { kind: 'miss', shooterId: shooter.id });
+    sendEvent(room, { kind: 'miss', shooterId: shooter.id, reason: missReason });
   }
   if (shooter.ammo === 0) shooter.reloadingUntil = now + RELOAD_MS;
   broadcast(room);
