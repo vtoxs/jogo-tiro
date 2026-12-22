@@ -1,0 +1,1 @@
+{"dependencies":{"ws":"^8.18.0"},"description":"Jogo de tiro com câmera estilo Light Wars AR (sem ARCore): salas por código, cada um no seu celular, vida sincronizada pelo servidor.","engines":{"node":">=18"},"main":"server.js","name":"tiro-na-camera","scripts":{"start":"node server.js"},"version":"1.0.0"}
