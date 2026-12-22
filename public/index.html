@@ -45,7 +45,13 @@
   #overlay { position:absolute; inset:0; display:none; flex-direction:column; align-items:center; justify-content:center; gap:16px; background:rgba(2,6,23,.72); text-align:center; padding:24px; z-index:5; }
   #overlay .big { max-width:340px; }
   #countdown { font-size:84px; font-weight:bold; }
-  #toast { position:absolute; left:50%; bottom:170px; transform:translateX(-50%); background:rgba(0,0,0,.7); padding:8px 16px; border-radius:20px; font-size:15px; display:none; }
+  #toast { position:absolute; left:50%; bottom:170px; transform:translateX(-50%); background:rgba(0,0,0,.7); padding:8px 16px; border-radius:20px; font-size:15px; display:none; z-index:6; }
+  #detections { position:absolute; inset:0; pointer-events:none; }
+  .person-box { position:absolute; border:3px solid rgba(255,255,255,.85); border-radius:10px; }
+  .person-box span { position:absolute; top:-26px; left:0; background:rgba(0,0,0,.65); padding:2px 8px; border-radius:10px; font-size:13px; font-weight:bold; white-space:nowrap; }
+  .person-box.on-aim { border-color:#22c55e; box-shadow:0 0 18px rgba(34,197,94,.8); }
+  #crosshair.on-aim { color:#22c55e; transform:translate(-50%,-50%) scale(1.25); }
+  #detStatus { align-self:center; background:rgba(0,0,0,.6); padding:4px 12px; border-radius:14px; font-size:13px; font-weight:bold; }
 </style>
 </head>
 <body>
@@ -60,11 +66,13 @@
   <p id="menuMsg"></p>
   <div class="warn">⚠️ <b>Segurança:</b> joguem num lugar privado e conhecido, sem correr, olhando onde pisam pra não tropeçar. Nada de apontar o celular pra estranhos na rua, combinado?</div>
   <p style="font-size:14px;opacity:.85">📱 Mire virando o corpo com o celular (ou arrastando o dedo na tela). ◀ ▶ anda de lado pra desviar — dê o passo de verdade também!</p>
+  <p style="font-size:14px;opacity:.85">🎯 O tiro só conta se acertar a pessoa de verdade na câmera: a mira fica <b style="color:#22c55e">verde</b> quando seu amigo estiver no meio dela. A detecção roda só no seu celular — <b>nenhuma imagem da câmera é gravada nem enviada</b>, só a informação do tiro.</p>
 </div>
 
 <div id="game">
   <div id="fallback"><div class="sun"></div></div>
   <video id="cam" autoplay playsinline muted></video>
+  <div id="detections"></div>
   <div id="markers"></div>
   <div id="crosshair">＋</div>
   <div id="hitmarker">✕</div>
@@ -80,6 +88,7 @@
   <div id="damage"></div>
   <div id="hud">
     <div id="topinfo"><span id="roomCode"></span><span id="score"></span></div>
+    <div id="detStatus">🎯 Detecção de pessoa: carregando…</div>
     <div id="bars"></div>
     <div id="message"></div>
   </div>
@@ -152,18 +161,100 @@ document.addEventListener('touchend', () => lastTouch = null);
 function currentHeading() { return hasSensor ? norm180(heading + dragAim) : dragAim; }
 function currentPitch() { return hasSensor ? pitch + dragPitch : dragPitch; }
 
-// ----- câmera -----
+// ----- câmera + detecção de pessoa (só no celular, sem enviar imagem) -----
+// TensorFlow.js + COCO-SSD lite: modelo leve, roda ~6x/s pra não pesar no A16.
+let cameraOk = false, detectionMode = false, detModel = null, detBusy = false;
+let lastDet = { at: 0, personNaMira: false, centrality: 0, sizeRelative: 0 };
+
+function setDetStatus(text) { $('detStatus').textContent = text; }
+function detectionFallback(reason) {
+  detectionMode = false;
+  lastDet = { at: 0, personNaMira: false, centrality: 0, sizeRelative: 0 };
+  $('detections').innerHTML = '';
+  $('crosshair').classList.remove('on-aim');
+  setDetStatus('⚠️ Sem detecção de pessoa (modo direção)');
+  toast(reason);
+}
+const loadScript = (src) => new Promise((resolve, reject) => {
+  const s = document.createElement('script');
+  s.src = src; s.onload = resolve; s.onerror = reject;
+  document.head.appendChild(s);
+});
+async function startDetection() {
+  if (!cameraOk) { detectionFallback('Sem câmera: modo direção, sem detecção ⚠️'); return; }
+  try {
+    setDetStatus('🎯 Detecção de pessoa: carregando modelo…');
+    await loadScript('https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.17.0/dist/tf.min.js');
+    await loadScript('https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js');
+    detModel = await cocoSsd.load({ base: 'lite_mobilenet_v2' });
+    detectionMode = true;
+    setDetStatus('🎯 Detecção de pessoa: ligada — mira fica verde na pessoa');
+    setInterval(detectPeople, 160);
+  } catch (e) {
+    detectionFallback('Não carregou a detecção: modo direção ⚠️');
+  }
+}
+async function detectPeople() {
+  const video = $('cam');
+  if (!detectionMode || detBusy || document.hidden || video.readyState < 2 || !video.videoWidth) return;
+  detBusy = true;
+  try {
+    const preds = await detModel.detect(video, 5, 0.45);
+    const people = preds.filter((p) => p.class === 'person' && p.score >= 0.45);
+    // Vídeo em object-fit:cover — converte a caixa pra coordenadas da tela.
+    const vw = innerWidth, vh = innerHeight;
+    const scale = Math.max(vw / video.videoWidth, vh / video.videoHeight);
+    const offX = (vw - video.videoWidth * scale) / 2;
+    const offY = (vh - video.videoHeight * scale) / 2;
+    const cx = vw / 2, cy = vh / 2;
+    let best = null;
+    const boxesHtml = people.map((p) => {
+      const [bx, by, bw, bh] = p.bbox;
+      const x = bx * scale + offX, y = by * scale + offY, w = bw * scale, h = bh * scale;
+      const marginX = Math.max(24, w * 0.08), marginY = Math.max(24, h * 0.08);
+      const onAim = cx >= x - marginX && cx <= x + w + marginX && cy >= y - marginY && cy <= y + h + marginY;
+      const dist = Math.hypot(cx - (x + w / 2), cy - (y + h / 2));
+      const centrality = Math.max(0, Math.min(1, 1 - dist / Math.max(w / 2, 1)));
+      const sizeRelative = Math.max(0, Math.min(1, (w * h) / (vw * vh)));
+      if (onAim && (!best || centrality > best.centrality)) best = { centrality, sizeRelative };
+      return `<div class="person-box ${onAim ? 'on-aim' : ''}" style="left:${x}px;top:${y}px;width:${w}px;height:${h}px"><span>${onAim ? '🎯 Na mira!' : 'Pessoa'}</span></div>`;
+    }).join('');
+    $('detections').innerHTML = boxesHtml;
+    lastDet = {
+      at: Date.now(),
+      personNaMira: !!best,
+      centrality: best ? best.centrality : 0,
+      sizeRelative: best ? best.sizeRelative : 0,
+    };
+    $('crosshair').classList.toggle('on-aim', !!best);
+  } catch (e) { /* quadro ruim: mantém última detecção até expirar */ }
+  detBusy = false;
+}
+// Dados mínimos do tiro (nenhuma imagem sai do celular).
+function shotDetection() {
+  const fresh = Date.now() - lastDet.at < 700;
+  return {
+    detectionMode,
+    personNaMira: detectionMode && fresh && lastDet.personNaMira,
+    centrality: fresh ? lastDet.centrality : 0,
+    sizeRelative: fresh ? lastDet.sizeRelative : 0,
+  };
+}
+
 async function startCamera() {
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: 'environment' }, audio: false,
+      video: { facingMode: 'environment', width: { ideal: 640 }, height: { ideal: 480 } }, audio: false,
     });
     $('cam').srcObject = stream;
     $('fallback').style.display = 'none';
+    cameraOk = true;
   } catch (e) {
     $('cam').style.display = 'none';
+    cameraOk = false;
     toast('Sem câmera: jogando com cenário desenhado 🙂');
   }
+  startDetection();
 }
 
 // ----- rede -----
@@ -206,7 +297,7 @@ $('readyBtn').onclick = () => {
 };
 
 function shoot() {
-  send({ type: 'shoot', heading: currentHeading(), pitch: currentPitch() });
+  send({ type: 'shoot', heading: currentHeading(), pitch: currentPitch(), ...shotDetection() });
   $('gun').classList.add('kick');
   $('flash').style.opacity = 1;
   beep(160, 0.12, 'sawtooth', 0.2); beep(70, 0.18, 'square', 0.15);
@@ -246,6 +337,9 @@ function onEvent(ev) {
       if (navigator.vibrate) navigator.vibrate(120);
       setTimeout(() => $('damage').style.opacity = 0, 260);
     }
+  } else if (ev.kind === 'miss' && ev.shooterId === myId) {
+    beep(300, 0.09, 'sine', 0.12);
+    toast(ev.reason === 'no-person' ? 'Errou! Mira na pessoa 🎯' : 'Errou! Aponta pro amigo 🎯');
   } else if (ev.kind === 'kill') {
     toast(`💥 ${ev.name} derrubou ${ev.victim}!`);
     beep(660, 0.15, 'sine', 0.2);
